@@ -1398,18 +1398,29 @@ test("binding-type-mismatch: correctly typed protocol columns stay silent", () =
 // over a payload-controlled array is a hang the caller cannot defend
 // against — in a browser tab it is the whole page.
 //
-// These budgets are deliberately loose (a fast machine does the linear
-// version in tens of milliseconds). They are there to catch a
-// reintroduced quadratic scan, which at these sizes costs minutes, not a
-// few hundred milliseconds.
+// The tests are there to catch a reintroduced quadratic scan. They measure
+// CPU time and keep the fastest of three runs, because the time on the
+// clock grows with whatever else the machine does: linear code has taken
+// more than twice its usual time on a busy CI runner.
+
+function fastestCpuMs(run: () => void): number {
+  let fastest = Infinity;
+  for (let i = 0; i < 3; i++) {
+    const before = process.cpuUsage();
+    run();
+    const used = process.cpuUsage(before);
+    fastest = Math.min(fastest, (used.user + used.system) / 1000);
+  }
+  return fastest;
+}
 
 test("scanNamedParameters is linear in the parameter count", () => {
   const names = Array.from({ length: 80000 }, (_, i) => `p${i}`);
   const sql = `SELECT ${names.map((n) => `:${n}`).join(", ")}`;
-  const started = Date.now();
-  const scanned = scanNamedParameters(sql);
-  assert.equal(scanned.length, names.length);
-  assert.ok(Date.now() - started < 1000, "scanNamedParameters did not scale");
+  const ms = fastestCpuMs(() => {
+    assert.equal(scanNamedParameters(sql).length, names.length);
+  });
+  assert.ok(ms < 1000, `scanNamedParameters did not scale: ${ms} ms`);
 });
 
 test("binding/parameter cross-checks are linear in the binding count", () => {
@@ -1436,33 +1447,45 @@ test("binding/parameter cross-checks are linear in the binding count", () => {
       },
     ],
   };
-  const started = Date.now();
-  const found = codes(lintScript(payload, manifest));
-  assert.ok(found.includes("missing-binding"), JSON.stringify(found.slice(0, 5)));
-  assert.ok(Date.now() - started < 1000, "lintScript did not scale with bindings");
+  const ms = fastestCpuMs(() => {
+    const found = codes(lintScript(payload, manifest));
+    assert.ok(found.includes("missing-binding"), JSON.stringify(found.slice(0, 5)));
+  });
+  assert.ok(ms < 1000, `lintScript did not scale with bindings: ${ms} ms`);
 });
 
 test("list child/parent colocation is linear in the insert count", () => {
   // The colocation pass looked a parent up with
   // inserts.find(...callIds.includes(...)) — a scan of every insert, and
   // of every call id on it, for every call id of every child insert.
-  const count = 20000;
-  const parents = Array.from({ length: count }, (_, i) => ({
-    sql: `INSERT INTO call_get_values (call_id, input_default_value) VALUES ('q-${i}', 0)`,
-  }));
-  const children = Array.from({ length: count }, (_, i) => ({
-    sql:
-      "INSERT INTO call_get_values__input_keys (call_id, item_index, input_key) " +
-      `VALUES ('q-${i}', 0, 'k')`,
-  }));
-  const payload = {
-    engine: "sqlite-host-v1",
-    requiredApiLevel: 1,
-    requiredMethods: ["getValues"],
-    steps: [{ id: "s1", statements: [...parents, ...children] }],
+  //
+  // The rest of the lint is slow enough here that no time budget fits every
+  // machine, so this compares two sizes. Ten times the inserts took 4 to 7
+  // times the CPU time, and 66 times with the old scan.
+  const cpuMsFor = (count: number): number => {
+    const parents = Array.from({ length: count }, (_, i) => ({
+      sql: `INSERT INTO call_get_values (call_id, input_default_value) VALUES ('q-${i}', 0)`,
+    }));
+    const children = Array.from({ length: count }, (_, i) => ({
+      sql:
+        "INSERT INTO call_get_values__input_keys (call_id, item_index, input_key) " +
+        `VALUES ('q-${i}', 0, 'k')`,
+    }));
+    const payload = {
+      engine: "sqlite-host-v1",
+      requiredApiLevel: 1,
+      requiredMethods: ["getValues"],
+      steps: [{ id: "s1", statements: [...parents, ...children] }],
+    };
+    return fastestCpuMs(() => {
+      const found = codes(lintScript(payload, manifest));
+      assert.ok(!found.includes("list-child-later-step"), JSON.stringify(found.slice(0, 5)));
+    });
   };
-  const started = Date.now();
-  const found = codes(lintScript(payload, manifest));
-  assert.ok(!found.includes("list-child-later-step"), JSON.stringify(found.slice(0, 5)));
-  assert.ok(Date.now() - started < 1500, "lintScript did not scale with inserts");
+  const small = cpuMsFor(4000);
+  const large = cpuMsFor(40000);
+  assert.ok(
+    large < 25 * small,
+    `lintScript did not scale with inserts: ${small} ms for 4000, ${large} ms for 40000`,
+  );
 });
